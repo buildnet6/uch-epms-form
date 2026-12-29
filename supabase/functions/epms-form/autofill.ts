@@ -28,7 +28,9 @@ const pickN = (r: () => number, lo: number, hi: number) => lo + Math.floor(r() *
 const norm = (s: string) => String(s || "").replace(/\s+/g, " ").trim();
 const key = (t: { code: string; kra: string }) => `${norm(t.code)}|${norm(t.kra)}`;
 function scaleOf(t: Task): Scale | null {
-  const h = SCALE_H[hash(key(t)).toString(16)];
+  // the contract text as typed may differ from the master by a final full stop
+  const k0 = key(t), alt = k0.endsWith(".") ? k0.replace(/\.+$/, "") : k0 + ".";
+  const h = SCALE_H[hash(k0).toString(16)] || SCALE_H[hash(alt).toString(16)];
   if (h) { const [k, tg, lo, fr] = h.split(","); return { kind: k === "p" ? "pct" : k === "c" ? "count" : "min", target: tg === "" ? null : Number(tg), lower: lo === "1", frac: fr === "1" }; }
   const c = t.custom;                                     // a nurse's own task (not in the master)
   if (c && c.target !== undefined && c.target !== "") {
@@ -151,13 +153,24 @@ const IMPROVE: Record<string, string> = {
 
 export type AutofillReport = {
   changed: boolean; months_filled: string[]; rows_added: number; results_filled: number; issues_written: number;
-  duplicates_removed: number; extras_filled: string[]; tasks_not_used: string[]; missing_priority: string[]; note?: string;
+  duplicates_removed: number; extras_filled: string[]; tasks_not_used: string[]; missing_priority: string[]; note?: string; results_raised?: string[];
 };
 
-export function autofill(data: any): { data: any; report: AutofillReport } {
+// Options (used by the admin assistant; the nurse-facing form calls autofill(data) with none):
+// - full_year: every chosen task (up to 10) goes in every month, results always at or above target,
+//   and results she typed below target are lifted to target (each one reported);
+// - start_month (1-12): months before it are left blank and marked so the builder prints them blank;
+// - year: the workbook year (also used in the year-end goal sentence).
+export type AutofillOptions = { full_year?: boolean; start_month?: number; year?: number };
+
+export function autofill(data: any, opts: AutofillOptions = {}): { data: any; report: AutofillReport } {
   const d = JSON.parse(JSON.stringify(data || {}));
   const rep: AutofillReport = { changed: false, months_filled: [], rows_added: 0, results_filled: 0, issues_written: 0, duplicates_removed: 0,
     extras_filled: [], tasks_not_used: [], missing_priority: [] };
+  const full = !!opts.full_year;
+  const start = Math.min(12, Math.max(1, Math.round(Number(opts.start_month) || 1))) - 1;
+  const year = Number.isInteger(Number(opts.year)) && Number(opts.year) > 2000 ? Number(opts.year)
+    : Number.isInteger(Number(d.year)) ? Number(d.year) : 2025;
   const emp = d.employee || {}, sup = d.supervisor || {}, cso = d.countersigning_officer || {};
 
   // priority details: reported, never invented
@@ -205,6 +218,26 @@ export function autofill(data: any): { data: any; report: AutofillReport } {
     m.rows = keep;
   });
 
+  if (full) {
+    // every chosen task in every month from her start month; months before it stay empty
+    const all = tasks.slice(0, 10);
+    if (tasks.length > 10) rep.note = `She has ${tasks.length} tasks; the quarterly page holds 10, so the first 10 are used each month.`;
+    months.forEach((m, mi) => {
+      if (mi < start) { if (m.rows.length) m.rows = []; return; }
+      const had = new Set(m.rows.filter((x) => x.kra).map((x) => key(x)));
+      const kept = m.rows.filter((x) => x.kra && all.some((t) => key(t) === key(x)));
+      const extra = m.rows.filter((x) => x.kra && !all.some((t) => key(t) === key(x)));
+      const add = all.filter((t) => !had.has(key(t))).map((t) => ({ kra: t.kra, code: t.code, output: "", issues: "", auto: true } as Row));
+      if (add.length && !kept.length) rep.months_filled.push(m.month);
+      rep.rows_added += add.length;
+      // her tasks in contract order, then any extra task she added herself while there is space
+      const ordered = all.map((t) => kept.find((x) => key(x) === key(t)) || add.find((x) => key(x) === key(t))!).filter(Boolean);
+      m.rows = ordered.concat(extra).slice(0, 10);
+    });
+    if (start > 0) d.blank_empty_periods = true; else delete d.blank_empty_periods;
+    d.year = year;
+  }
+
   // how much each task matters to her: used by her > matches her unit > the rest
   const used = new Map<string, number>();
   months.forEach((m) => m.rows.forEach((x) => { if (x.kra) used.set(key(x), (used.get(key(x)) || 0) + 1); }));
@@ -226,7 +259,7 @@ export function autofill(data: any): { data: any; report: AutofillReport } {
   let cursor = 0;
   const core = order.filter((t) => used.has(key(t))).slice(0, coreN);   // the tasks she used herself come back every quarter
 
-  for (let q = 0; q < 4; q++) {
+  for (let q = 0; q < 4 && !full; q++) {
     const qm = months.slice(q * 3, q * 3 + 3);
     const set: string[] = [];
     const add = (k: string) => { if (set.length < 6 && !set.includes(k)) set.push(k); };
@@ -264,12 +297,18 @@ export function autofill(data: any): { data: any; report: AutofillReport } {
     const n = (occ.get(k) || 0); occ.set(k, n + 1);
     let met = true;
     if (!String(x.output || "").trim()) {
-      const below = !lastBelow.get(k) && mi > 0 && r() < 0.12;
+      const below = !full && !lastBelow.get(k) && mi > 0 && r() < 0.12;
       const res = result(scaleOf(t), r, below);
       if (res) { x.output = res.value; met = res.met; lastBelow.set(k, !res.met); x.auto = true; rep.results_filled++; }
     } else {
       const s = scaleOf(t), v = Number(String(x.output).replace(/[^\d.]/g, ""));
       if (s && s.target !== null && Number.isFinite(v)) { const tv = s.frac && v <= 1 ? v * 100 : v; met = s.lower ? tv <= Number(s.target) : tv >= Number(s.target); }
+      if (full && !met) {
+        // our standard: every result at or above target; her figure is lifted and reported
+        const res = result(s, r, false);
+        if (res) { rep.results_raised = [...(rep.results_raised || []), `${m.month}: ${plain(x.kra)} ${x.output} -> ${res.value}`]; x.output = res.value; met = true;
+          if (/^\s*target (not )?met\b/i.test(x.issues || "")) x.issues = ""; }
+      }
     }
     if (!String(x.issues || "").trim()) {
       const causes = CAUSES[catOf(x.kra)] || CAUSES.care;
@@ -296,12 +335,12 @@ export function autofill(data: any): { data: any; report: AutofillReport } {
     outstanding_performance: top.length >= 2 ? `Met the set targets in ${plain(top[0].kra)} and ${plain(top[1].kra)} through the year.` : `Met the set targets in ${plain(top[0].kra)} through the year.`,
     areas_of_improvement: `${IMPROVE[resources[0]] || "Adequate staffing"}${resources[1] && IMPROVE[resources[1]] && IMPROVE[resources[1]] !== IMPROVE[resources[0]] ? " and " + IMPROVE[resources[1]].charAt(0).toLowerCase() + IMPROVE[resources[1]].slice(1) : ""}.`,
     training_needs: (kids && !["students", "theatre", "palliative"].includes(mainCat || "") ? "Paediatric emergency and palliative care training." : TRAINING[mainCat || ""]) || (/director|chief/i.test(emp.designation || "") ? TRAINING.admin : "Continuing clinical nursing education and skills update."),
-    future_goals: `To sustain quality nursing care${where} and meet every monthly target in 2026.`,
+    future_goals: `To sustain quality nursing care${where} and meet every monthly target in ${year + 1}.`,
     other_feedback: "Continued teamwork and support from management will help sustain these results.",
   };
   EXTRA_KEYS.forEach((k) => { if (!String(x[k] || "").trim()) { x[k] = w[k]; rep.extras_filled.push(k); } });
 
   d.monthly = months.map((m) => ({ ...m, rows: m.rows.map(({ auto, ...rest }) => rest) }));
-  rep.changed = rep.rows_added + rep.results_filled + rep.issues_written + rep.duplicates_removed + rep.extras_filled.length > 0;
+  rep.changed = rep.rows_added + rep.results_filled + rep.issues_written + rep.duplicates_removed + rep.extras_filled.length + (rep.results_raised?.length || 0) > 0 || (full && JSON.stringify(data?.monthly) !== JSON.stringify(d.monthly));
   return { data: d, report: rep };
 }

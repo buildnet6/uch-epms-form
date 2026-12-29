@@ -254,7 +254,7 @@ details.fold>.body{padding:0 2px 12px 22px}
   <!-- dashboard -->
   <main id="app" hidden>
     <div class="top">
-      <div><div class="eyebrow">UCH EPMS 2025 · Admin</div><h1>Dashboard</h1>
+      <div><div class="eyebrow">UCH EPMS · Admin</div><h1>Dashboard</h1>
         <span class="updated"><span class="dot" id="live_dot"></span><span id="updated">Loading…</span></span></div>
       <div class="right">
         <button class="btn small primary" id="ai_btn" title="Type or dictate changes; attach signatures and sample forms">✦ Assistant</button>
@@ -356,7 +356,7 @@ details.fold>.body{padding:0 2px 12px 22px}
   <div class="panel-head"><div><div class="eyebrow">Admin assistant</div><h2 id="ai_h">Tell me what to change</h2><div class="small muted" id="ai_focus"></div></div>
     <div class="acts"><button class="btn small ghost" id="ai_new">New</button><button class="btn small ghost" id="ai_close">Close</button></div></div>
   <div id="ai_setup"></div>
-  <div class="ai-cfg"><select id="ai_hist" aria-label="Earlier conversations" style="max-width:240px"><option value="">Earlier conversations…</option></select><label>Engine <select id="ai_model"><option value="claude-opus-5-5">Opus 5.5 (best)</option><option value="claude-sonnet-5">Sonnet 5 (faster, cheaper)</option></select></label>
+  <div class="ai-cfg"><select id="ai_hist" aria-label="Earlier conversations" style="max-width:240px"><option value="">Earlier conversations…</option></select><label>Engine <select id="ai_model"><option value="auto">Free (Gemini) + Claude backup</option><option value="gemini">Free only (Gemini)</option><option value="claude-sonnet-5">Claude Sonnet 5 (paid)</option><option value="claude-opus-5-5">Claude Opus 5.5 (paid)</option></select></label>
     <span class="muted" id="ai_ready"></span></div>
   <div class="ai-log" id="ai_log"></div>
   <div class="ai-att" id="ai_att"></div>
@@ -971,7 +971,7 @@ $("pc_save").onclick = async ()=>{
 const AI_URL = "https://myebhfkovfmltoirptrl.supabase.co/functions/v1/epms-assistant";
 const AI = {msgs:[], focus:null, busy:false, att:[], cfg:null, rec:null, conv:null, awaiting:false, subject:null, context:"", planBox:null};
 const newConv = ()=> (crypto.randomUUID ? crypto.randomUUID() : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c=>(c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16)));
-const WRITES = ["update_record","set_signature","create_record","set_payment","build_now","delete_record"];
+const WRITES = ["update_record","set_signature","create_record","set_payment","build_now","delete_record","fill_workbook","copy_from_record"];
 const plain = h => { const d=document.createElement("div"); d.innerHTML=h; return d.textContent; };
 function aiLog(entries){   // saved in order; never blocks the conversation
   if(!AI.conv || !entries.length) return;
@@ -1041,12 +1041,13 @@ async function openAI(focus){
   const c=AI.cfg, notes=[];
   if(c.err) notes.push("The assistant service isn't reachable yet.");
   else{
-    if(!c.ai) notes.push(`AI engine not ready: ${esc(c.ai_error||"check ANTHROPIC_API_KEY in Supabase (Edge Functions → Secrets)")}.`);
+    if(!c.ai) notes.push(`AI engine not ready: ${esc(c.ai_error||"add GEMINI_API_KEY in Supabase (Edge Functions → Secrets)")}.`);
+    else if(!c.gemini) notes.push(`Free engine not ready: ${esc(c.gemini_error||"add GEMINI_API_KEY")} (Supabase → Edge Functions → Secrets). Until then the paid Claude backup answers.`);
     if(!c.fast_build) notes.push(`Fast builds not ready: ${esc(c.build_error||"check GH_DISPATCH_TOKEN")}. Builds will wait for the schedule.`);
   }
   $("ai_setup").innerHTML = notes.length ? `<div class="help"><b>Setup:</b> ${notes.join(" ")}</div>` : "";
-  $("ai_ready").textContent = notes.length ? "" : "✓ Ready";
-  if(!$("ai_log").children.length){ aiAdd("ai-step", "Tell me what to change. I can fill or rebuild a workbook, change tasks, figures, people or comments, add signatures, read sample forms and job descriptions, mark payment when you say so, remove duplicates, and start the build. Before changing anything I show you the plan and wait for your Yes. Everything is saved to her history.\n\nSignatures: attach the photo, pick whose it is, and check the cleaned preview."); loadEarlier(); }
+  $("ai_ready").textContent = notes.length ? "" : `✓ Ready${c.gemini_model?` · free engine ${c.gemini_model}`:""}`;
+  if(!$("ai_log").children.length){ aiAdd("ai-step", "Tell me what to change. I can fill a whole year for any year (2025, 2026 and on), copy a colleague's supervisor and counter-signer with their signatures, answer questions across all records (who is unpaid, unbuilt, failed), fill or rebuild a workbook, change tasks, figures, people or comments, add signatures, read sample forms and job descriptions, mark payment when you say so, remove duplicates, and start the build. Before changing anything I show you the plan and wait for your Yes. Everything is saved to her history.\n\nSignatures: attach the photo, pick whose it is, and check the cleaned preview."); loadEarlier(); }
 }
 function closeAI(){ $("ai").hidden=true; $("ai_scrim").hidden=true; aiStopMic(); if(openId && !$("drawer").hidden) paintHistory(openId); }
 $("ai_btn").onclick=()=>openAI(openId||null);
@@ -1056,8 +1057,9 @@ $("ai_hist").onchange=e=>{ const v=e.target.value; e.target.value=""; if(v) show
 document.addEventListener("click", e=>{ const b=e.target.closest("[data-conv]"); if(b){ e.preventDefault(); showConversation(b.dataset.conv, b.dataset.convfor||undefined); } });
 document.addEventListener("click", e=>{ const b=e.target.closest("[data-ai]"); if(b){ openAI(b.dataset.ai); } });
 document.addEventListener("keydown", e=>{ if(e.key==="Escape" && !$("ai").hidden) closeAI(); });
-try{ const m=localStorage.getItem("epms_ai_model"); if(m) $("ai_model").value=m; }catch(e){}
-$("ai_model").onchange=()=>{ try{ localStorage.setItem("epms_ai_model", $("ai_model").value); }catch(e){} };
+try{ const m=localStorage.getItem("epms_ai_engine"); if(m) $("ai_model").value=m; }catch(e){}
+if(!$("ai_model").value) $("ai_model").value="auto";
+$("ai_model").onchange=()=>{ try{ localStorage.setItem("epms_ai_engine", $("ai_model").value); }catch(e){} };
 
 // dictation (Chrome, Edge, Android)
 function aiStopMic(){ if(AI.rec){ try{ AI.rec.stop(); }catch(e){} AI.rec=null; $("ai_mic").classList.remove("on"); $("ai_mic").textContent="🎤 Talk"; } }
@@ -1184,6 +1186,11 @@ function stepText(name, input){
     case "build_status": return "Checking the build";
     case "delete_record": return "Deleting the record" + (input.reason?` (${esc(input.reason)})`:"");
     case "propose_plan": return "Writing out the plan";
+    case "fill_workbook": return (input.full_year===false ? "Filling the gaps" : `Filling the full year${input.year?` (${input.year})`:""}`) + (input.start_month>1?` from month ${input.start_month}`:"");
+    case "copy_from_record": return "Copying " + esc((input.parts||[]).join(", ").replace(/_/g," ")) + " from another record";
+    case "list_records": return "Listing records";
+    case "overview": return "Adding up the totals";
+    case "show_files": return "Getting her files";
   }
   return esc(name);
 }
@@ -1214,11 +1221,12 @@ function compactMsgs(msgs){
 async function streamTurn(model, approved){
   const r = await fetch(AI_URL, {method:"POST", headers:{"Content-Type":"application/json"},
     body: JSON.stringify({action:"chat", key:KEY, model, approved, focus_id:AI.focus, messages:compactMsgs(AI.msgs)})});
-  if(!r.ok){ let j={}; try{ j=await r.json(); }catch(e){} throw new Error(j.error==="no_ai_key" ? "The Anthropic API key isn't set up yet (see Setup above)." : (j.message||j.error||("Error "+r.status))); }
+  if(!r.ok){ let j={}; try{ j=await r.json(); }catch(e){} throw new Error(j.message||j.error||("Error "+r.status)); }
   const reader=r.body.getReader(), dec=new TextDecoder(); let buf="", stop=null; const blocks=[]; let bubble=null;
   for(;;){ const {value, done}=await reader.read(); if(done) break; buf+=dec.decode(value,{stream:true});
     let k; while((k=buf.indexOf("\n\n"))>=0){ const chunk=buf.slice(0,k); buf=buf.slice(k+2);
       const line=chunk.split("\n").find(l=>l.startsWith("data:")); if(!line) continue; let ev; try{ ev=JSON.parse(line.slice(5)); }catch(e){ continue; }
+      if(ev.type==="engine"){ if(ev.note) aiAdd("ai-step", esc(ev.note)); continue; }
       if(ev.type==="content_block_start"){ const b=ev.content_block; blocks[ev.index] = b.type==="tool_use" ? {...b, _json:""} : {...b, text:b.text||""}; if(b.type==="text"){ bubble=aiAdd("ai-msg bot",""); } }
       else if(ev.type==="content_block_delta"){ const b=blocks[ev.index]; if(!b) continue;
         if(ev.delta.type==="text_delta"){ b.text+=ev.delta.text; if(bubble){ bubble.textContent=b.text; $("ai_log").scrollTop=$("ai_log").scrollHeight; } }
@@ -1297,6 +1305,7 @@ async function aiSend(textOverride, approve){
         if(WRITES.includes(c.name) && !(v && v.error && /^Not approved/.test(v.error))) logs.push({role:"step", content: plain(line) + (v && v.error ? " - " + v.error : ""), meta: v && v.error ? {error:true} : {}});
         if(c.name==="create_record" && v && v.ok && v.id) AI.subject = v.id;
         if(c.name==="build_now" && v && v.ok) built.add(c.input.id);
+        if(c.name==="show_files" && v && v.ok) showFiles(c.input.id);
         if(c.name==="delete_record" && v && v.ok){ AI.changed=true; if(AI.focus===c.input.id) AI.focus=null; if(AI.subject===c.input.id) AI.subject=null; }
         if(["update_record","set_signature","set_payment","create_record"].includes(c.name) && v && v.ok) AI.changed=true; });
       if(logs.length) aiLog(logs);
@@ -1328,10 +1337,7 @@ async function watchBuild(id, box, logIt){
     if(Date.now()-start>12*60_000){ if(box) box.innerHTML="Still building after 12 minutes. Check her record in a little while."; return; }
     let f; try{ f=await bcall("files",{id}); }catch(e){ return setTimeout(tick,15000); }
     if(f.built_at && f.built_at!==base){
-      const pick=re=>f.files.find(x=>re.test(x.name)); const xl=pick(/\.xlsx$/), pr=pick(/_Printed\.pdf$/), sm=pick(/_Summary\.pdf$/), rep=f.report||{};
-      const html=`<b>Ready.</b> ${rep.quarters?`Quarters ${rep.quarters.join(", ")}`:""}${rep.results_total!=null?` · ${rep.results_met}/${rep.results_total} at target`:""}
-        <div class="acts" style="margin-top:6px">${pr?`<a class="btn small primary" href="${pr.view}" target="_blank" rel="noopener">View printed</a>`:""}${xl?`<a class="btn small" href="${xl.download}">Workbook (.xlsx)</a>`:""}${pr?`<a class="btn small" href="${pr.download}">Printed PDF</a>`:""}${sm?`<a class="btn small" href="${sm.download}">Summary</a>`:""}</div>
-        ${(rep.flags||[]).length?`<div class="small" style="margin-top:6px">To check: ${esc(rep.flags.join("; "))}</div>`:""}`;
+      const rep=f.report||{}, html=filesHtml(f);
       if(box) box.innerHTML=html; else toast("Her workbook is ready");
       if(logIt && conv) acall("log", {conversation_id:conv, entries:[{submission_id:id, role:"step", content:`Files built${rep.quarters?`: quarters ${rep.quarters.join(", ")}`:""}${rep.results_total!=null?`, ${rep.results_met}/${rep.results_total} at target`:""}`}]}).catch(()=>{});
       try{ await loadBuild(); if(openId===id) openDetail(id,true); }catch(e){}
@@ -1341,6 +1347,22 @@ async function watchBuild(id, box, logIt){
     setTimeout(tick, 12000);
   };
   setTimeout(tick, 20000);
+}
+// her current files on screen now (or as soon as a waiting build finishes); the links never go to the AI
+async function showFiles(id){
+  const box=aiAdd("ai-files","Getting her files…");
+  let f; try{ f=await bcall("files",{id}); }catch(e){ box.textContent="Couldn't fetch her files."; return; }
+  const waiting = f.requested_at && (!f.built_at || f.requested_at>f.built_at) && !(f.failed_at && f.failed_at>f.requested_at);
+  if(f.built_at && f.files && f.files.length && !waiting){ box.innerHTML=filesHtml(f); return; }
+  if(waiting){ box.textContent="Her files are being built… they'll appear here when ready."; watchBuild(id, box, false); return; }
+  box.textContent = f.error ? `The last build failed: ${f.error}` : "Nothing built for her yet.";
+}
+function filesHtml(f){
+      const pick=re=>f.files.find(x=>re.test(x.name)); const xl=pick(/\.xlsx$/), pr=pick(/_Printed\.pdf$/), sm=pick(/_Summary\.pdf$/), rep=f.report||{};
+      const html=`<b>Ready.</b> ${rep.quarters?`Quarters ${rep.quarters.join(", ")}`:""}${rep.results_total!=null?` · ${rep.results_met}/${rep.results_total} at target`:""}
+        <div class="acts" style="margin-top:6px">${pr?`<a class="btn small primary" href="${pr.view}" target="_blank" rel="noopener">View printed</a>`:""}${xl?`<a class="btn small" href="${xl.download}">Workbook (.xlsx)</a>`:""}${pr?`<a class="btn small" href="${pr.download}">Printed PDF</a>`:""}${sm?`<a class="btn small" href="${sm.download}">Summary</a>`:""}</div>
+        ${(rep.flags||[]).length?`<div class="small" style="margin-top:6px">To check: ${esc(rep.flags.join("; "))}</div>`:""}`;
+      return html;
 }
 
 // ---------- start ----------

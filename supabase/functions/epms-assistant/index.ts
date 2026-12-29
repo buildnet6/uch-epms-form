@@ -1,23 +1,30 @@
 // EPMS admin assistant: the admin types or dictates what she wants (with signatures, sample forms or job
-// descriptions attached), Claude reads and edits the staff record through the tools below, and the build
-// starts straight away. Only the admin passcode opens it; the Anthropic key and the GitHub token live in
-// this project's secrets (ANTHROPIC_API_KEY, GH_DISPATCH_TOKEN) and never reach the browser.
+// descriptions attached), the AI reads and edits the staff record through the tools below, and the build
+// starts straight away. Only the admin passcode opens it. The AI runs on Google's free Gemini tier with Claude
+// as a backup (engines.ts); keys and the GitHub token live in this project's secrets (GEMINI_API_KEY,
+// ANTHROPIC_API_KEY, GH_DISPATCH_TOKEN) and never reach the browser. The heavy work (filling a year, copying
+// officials, analytics) is done here in code, so the AI only decides and writes; that keeps it quick and free.
+// Staff phone numbers, emails and IPPIS numbers are hidden from the AI ("[on file]").
 //
-// One "chat" call = one Claude turn, streamed back to the browser. If Claude asks for tools, the browser sends
+// One "chat" call = one AI turn, streamed back to the browser. If Claude asks for tools, the browser sends
 // them to "tools", gets the results, and calls "chat" again, so no single request runs long.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { SYSTEM_PROMPT } from "./prompt.ts";
+import { chat, pingGemini, pingClaude, CLAUDE_MODELS } from "./engines.ts";
+import { autofill } from "../epms-form/autofill.ts";
 
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
-const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
 const GH_TOKEN = Deno.env.get("GH_DISPATCH_TOKEN") ?? "";
 const REPO = "buildnet6/uch-epms-form";
-const MODELS = ["claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"];
+const ENGINES = ["auto", "gemini", ...CLAUDE_MODELS];
 const SIG_FIELD: Record<string, string> = { appraisee: "signature", supervisor: "supervisor_signature", cso: "cso_signature" };
-const ROOTS = new Set(["employee", "supervisor", "countersigning_officer", "kras", "monthly", "quarterly", "extras", "contract", "own_contract"]);
+const ROOTS = new Set(["employee", "supervisor", "countersigning_officer", "kras", "monthly", "quarterly", "extras", "contract", "own_contract",
+  "year", "drop_closed_sheets", "blank_empty_periods", "output_words", "objectives_from_contract", "sig_removed"]);
+const PEOPLE = ["employee", "supervisor", "countersigning_officer"], PRIVATE = ["phone", "email", "ippis"], MASK = "[on file]";
+const COPYABLE = ["supervisor", "countersigning_officer", "supervisor_signature", "cso_signature", "kras", "monthly", "quarterly", "extras", "contract", "own_contract"];
 // tools that change something: they run only after the admin has approved the written plan
-const WRITE_TOOLS = new Set(["update_record", "set_signature", "create_record", "set_payment", "build_now", "delete_record"]);
+const WRITE_TOOLS = new Set(["update_record", "set_signature", "create_record", "set_payment", "build_now", "delete_record", "fill_workbook", "copy_from_record"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
@@ -75,6 +82,18 @@ function withoutSignatures(data: any) {
   }
   return d;
 }
+// staff contact details never go to the AI; whatever it writes back as "[on file]" keeps the stored value
+function masked(data: any) {
+  const d = withoutSignatures(data);
+  for (const p of PEOPLE) for (const f of PRIVATE) if (d[p] && typeof d[p] === "object" && String(d[p][f] ?? "").trim()) d[p][f] = MASK;
+  return d;
+}
+function unmask(before: any, after: any) {
+  for (const p of PEOPLE) for (const f of PRIVATE) {
+    if (after?.[p] && typeof after[p] === "object" && String(after[p][f] ?? "").includes(MASK)) after[p][f] = before?.[p]?.[f] ?? "";
+  }
+}
+const yearOf = (d: any) => (Number.isInteger(Number(d?.year)) && Number(d.year) >= 2020 && Number(d.year) <= 2100 ? Number(d.year) : null);
 function setPath(obj: any, path: string, value: unknown, del: boolean) {
   const parts = path.split(".").filter(Boolean);
   if (!parts.length || !ROOTS.has(parts[0])) throw new Error(`path must start with one of ${[...ROOTS].join(", ")}`);
@@ -148,9 +167,24 @@ async function getRow(id: string) {
   return data;
 }
 
-// ---------- tools Claude can use ----------
+// every record, light (for lists and totals)
+async function allRows(includeArchived: boolean) {
+  const { data } = await db.from("epms_submissions")
+    .select("id, created_at, surname, first_name, ippis, unit, year, payment_status, complimentary, amount_paid, archived, is_test, built_at, build_failed_at, build_error, build_requested_at, data_updated_at, build_report, monthly:data->monthly, dyear:data->year")
+    .limit(5000);
+  return (data ?? []).filter((r: any) => !r.is_test && (includeArchived || !r.archived)).map((r: any) => {
+    const complete = formComplete({ monthly: r.monthly });
+    const last = Math.max(T(r.data_updated_at), T(r.build_requested_at));
+    const state = r.build_failed_at && T(r.build_failed_at) >= last ? "failed" : r.built_at && T(r.built_at) >= last ? "ready"
+      : (r.payment_status === "paid" || r.complimentary) && complete ? "waiting" : "not_built";
+    const { monthly: _m, ...rest } = r;
+    return { ...rest, complete, state, y: yearOf({ year: r.dyear }) ?? r.year ?? null };
+  });
+}
+
+// ---------- tools the AI can use ----------
 const TOOLS = [
-  { name: "propose_plan", description: "Before ANY change (update_record, set_signature, create_record, set_payment, build_now, delete_record), show the admin the plan and stop. She answers with Yes or with corrections. Read-only tools need no plan.",
+  { name: "propose_plan", description: "Before ANY change (update_record, fill_workbook, copy_from_record, set_signature, create_record, set_payment, build_now, delete_record), show the admin the plan and stop. She answers with Yes or with corrections. Read-only tools need no plan.",
     input_schema: { type: "object", properties: {
       record_id: { type: "string", description: "the record the plan is about, if one" },
       record_name: { type: "string" },
@@ -176,7 +210,26 @@ const TOOLS = [
       file_id: { type: "string" } }, required: ["id", "role", "file_id"] } },
   { name: "create_record", description: "Create a new staff record (when someone is not in the system yet). Returns the new id.",
     input_schema: { type: "object", properties: { employee: { type: "object" }, supervisor: { type: "object" },
-      countersigning_officer: { type: "object" }, note: { type: "string" } }, required: ["employee"] } },
+      countersigning_officer: { type: "object" }, year: { type: "integer", description: "workbook year, e.g. 2026 (default 2025)" },
+      note: { type: "string" } }, required: ["employee"] } },
+  { name: "fill_workbook", description: "Heavy lifting in one call: complete her monthly entries from her chosen tasks (kras). full_year=true puts every chosen task (up to 10) in every month from start_month to December, every result at or above target (her own figures are kept; any below target are lifted and reported), issues for each row, and the empty year-end answers. Months before start_month stay blank and print blank. Also sets the workbook year. full_year=false only fills what is empty, 2-3 tasks a month. Comments she or the admin wrote are kept; the builder writes sensible comments for any left empty.",
+    input_schema: { type: "object", properties: { id: { type: "string" }, full_year: { type: "boolean" },
+      start_month: { type: "integer", description: "1-12, the first month she worked; default 1" },
+      year: { type: "integer", description: "workbook year, e.g. 2026; default keeps the record's year" },
+      drop_closed_sheets: { type: "boolean", description: "true leaves out the two CLOSED contract sheets" },
+      competency_deduct: { type: "array", items: { type: "integer" }, description: "optional, 4 numbers 0-3, marks off competencies per quarter to keep quarter scores rising (e.g. [3,1,0,0])" },
+      summary: { type: "string" } }, required: ["id", "full_year"] } },
+  { name: "copy_from_record", description: "Copy parts of another staff record onto this one, server-side (signatures never pass through you). Parts: supervisor, countersigning_officer, supervisor_signature, cso_signature, kras, monthly, quarterly, extras, contract, own_contract. Typical: copy a colleague's supervisor and counter-signer with their signatures.",
+    input_schema: { type: "object", properties: { id: { type: "string", description: "the record to change" }, from_id: { type: "string", description: "the record to copy from" },
+      parts: { type: "array", items: { type: "string", enum: COPYABLE } }, summary: { type: "string" } }, required: ["id", "from_id", "parts"] } },
+  { name: "list_records", description: "List staff records with filters, for questions across the system (who is unpaid, who is paid but not built, failed builds, a unit, a year). Up to 100 rows, no contact details.",
+    input_schema: { type: "object", properties: { search: { type: "string", description: "name, unit or IPPIS words" }, unit: { type: "string" }, year: { type: "integer" },
+      payment: { type: "string", enum: ["paid", "unpaid", "complimentary", "any"] },
+      build: { type: "string", enum: ["ready", "waiting", "failed", "not_built", "any"] }, include_archived: { type: "boolean" }, limit: { type: "integer" } } } },
+  { name: "overview", description: "Totals for the whole system: records, paid, unpaid, complimentary, money received, built, waiting, failed builds (with names), forms incomplete, by year and by unit, new in the last 7 days.",
+    input_schema: { type: "object", properties: {} } },
+  { name: "show_files", description: "Show her built files (workbook, printed PDF, summary) as download links on the admin's screen. You will not see the links; tell her they are on screen.",
+    input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
   { name: "set_payment", description: "Only when the admin says so: mark the record paid (manual confirmation) or complimentary.",
     input_schema: { type: "object", properties: { id: { type: "string" }, status: { type: "string", enum: ["paid", "complimentary"] },
       amount: { type: "number" }, note: { type: "string" } }, required: ["id", "status"] } },
@@ -207,7 +260,7 @@ async function runTool(name: string, input: any, approved: boolean): Promise<unk
         .select("id, surname, first_name, ippis, unit, payment_status, complimentary, archived, is_test, built_at, build_report, data")
         .or(`surname.ilike.${like},first_name.ilike.${like},ippis.ilike.${like},unit.ilike.${like},phone.ilike.${like}`).limit(10);
       return (data ?? []).map((r: any) => ({ id: r.id, name: [r.first_name, r.surname].filter(Boolean).join(" "),
-        designation: r.data?.employee?.designation ?? "", unit: r.unit, ippis: r.ippis, paid: r.payment_status === "paid",
+        designation: r.data?.employee?.designation ?? "", unit: r.unit, ippis: r.ippis ? MASK : "", year: yearOf(r.data), paid: r.payment_status === "paid",
         complimentary: r.complimentary, archived: r.archived, test: r.is_test, built: !!r.built_at,
         quarters: r.build_report?.quarters ?? null, tasks: (r.data?.kras ?? []).length }));
     }
@@ -217,7 +270,7 @@ async function runTool(name: string, input: any, approved: boolean): Promise<unk
       return { id, payment_status: r.payment_status, complimentary: r.complimentary, admin_note: r.admin_note,
                form_complete: formComplete(r.data), last_build: { built_at: r.built_at, quarters: r.build_report?.quarters ?? null,
                flags: r.build_report?.flags ?? [], met: r.build_report?.results_met ?? null, total: r.build_report?.results_total ?? null },
-               data: withoutSignatures(r.data) };
+               data: masked(r.data) };
     }
     case "contract_catalog": {
       const s = String(input?.search ?? "").toLowerCase().trim();
@@ -235,8 +288,14 @@ async function runTool(name: string, input: any, approved: boolean): Promise<unk
       try {
         for (const c of changes) setPath(data, String(c?.path ?? ""), c?.value, !!c?.delete);
         tidy(data);
+        unmask(r.data, data);
+        if (data.year !== undefined && data.year !== null) {
+          const y = yearOf(data); if (!y) throw new Error("year must be a year such as 2026"); data.year = y;
+        }
       } catch (e) { return { error: String((e as Error).message) }; }
-      const { error } = await db.from("epms_submissions").update({ data, ...summaryCols(data) }).eq("id", id);
+      const cols: Record<string, unknown> = { data, ...summaryCols(data) };
+      if (yearOf(data)) cols.year = yearOf(data);
+      const { error } = await db.from("epms_submissions").update(cols).eq("id", id);
       if (error) return { error: "could not save" };
       await logEvent(id, String(input?.summary ?? "record updated"));
       return { ok: true, changed: changes.map((c: any) => c.path), form_complete: formComplete(data) };
@@ -259,11 +318,12 @@ async function runTool(name: string, input: any, approved: boolean): Promise<unk
         designation: clip(o?.designation) ?? "", ippis: clip(o?.ippis, 40) ?? "", email: clip(o?.email) ?? "", phone: clip(o?.phone, 40) ?? "" });
       const emp = { ...P(input?.employee), department: clip(input?.employee?.department) || "Clinical Nursing", unit: clip(input?.employee?.unit) ?? "" };
       if (!emp.surname || !emp.first_name) return { error: "surname and first name are required" };
-      const data = { form: "UCH-EPMS-DETAILS", version: 1, year: 2025, source: "admin", employee: emp,
+      const year = yearOf({ year: input?.year }) ?? 2025;
+      const data = { form: "UCH-EPMS-DETAILS", version: 1, year, source: "admin", employee: emp,
         supervisor: P(input?.supervisor), countersigning_officer: P(input?.countersigning_officer), kras: [],
         monthly: MONTHS.map((m) => ({ month: m, rows: [] })),
         extras: { outstanding_performance: "", areas_of_improvement: "", training_needs: "", future_goals: "", other_feedback: "" } };
-      const { data: row, error } = await db.from("epms_submissions").insert({ ...summaryCols(data), year: 2025, data, source: "admin",
+      const { data: row, error } = await db.from("epms_submissions").insert({ ...summaryCols(data), year, data, source: "admin",
         admin_note: clip(input?.note, 2000) || "Created by the assistant." }).select("id").single();
       if (error) return { error: "could not create" };
       await logEvent(row.id, `record created for ${emp.first_name} ${emp.surname}`);
@@ -287,6 +347,84 @@ async function runTool(name: string, input: any, approved: boolean): Promise<unk
       await db.from("epms_submissions").update({ build_requested_at: new Date().toISOString(), build_failed_at: null, build_error: null }).eq("id", id);
       const started = await dispatchBuild();
       return { ok: true, started_immediately: started, note: started ? "ready in about two minutes" : "queued for the next scheduled build" };
+    }
+    case "fill_workbook": {
+      if (!id) return { error: "bad id" };
+      const r = await getRow(id); if (!r) return { error: "not found" };
+      const opts = { full_year: input?.full_year !== false, start_month: Number(input?.start_month) || 1, year: yearOf({ year: input?.year }) ?? yearOf(r.data) ?? 2025 };
+      const { data: filled, report } = autofill(r.data ?? {}, opts);
+      if (report.note && !(filled.monthly ?? []).some((m: any) => (m.rows ?? []).length)) return { error: report.note };
+      if (typeof input?.drop_closed_sheets === "boolean") filled.drop_closed_sheets = input.drop_closed_sheets;
+      filled.year = opts.year;
+      const cd = Array.isArray(input?.competency_deduct) ? input.competency_deduct.slice(0, 4).map((x: any) => Math.max(0, Math.min(3, Math.round(Number(x) || 0)))) : null;
+      if (cd) {
+        const q = Array.isArray(filled.quarterly) ? filled.quarterly : [];
+        filled.quarterly = [0, 1, 2, 3].map((i) => ({ ...(q[i] ?? {}), competency_deduct: cd[i] ?? 0 }));
+      }
+      const stamp = { at: new Date().toISOString(), by: "admin", note: String(input?.summary ?? "filled by the assistant").slice(0, 200),
+        months_filled: report.months_filled, rows_added: report.rows_added, results_filled: report.results_filled };
+      filled.autofill = { ...stamp, runs: [...(Array.isArray(r.data?.autofill?.runs) ? r.data.autofill.runs.slice(-9) : []), stamp] };
+      const { error } = await db.from("epms_submissions").update({ data: filled, year: opts.year, ...summaryCols(filled) }).eq("id", id);
+      if (error) return { error: "could not save" };
+      await logEvent(id, `${opts.full_year ? "full year" : "gaps"} filled for ${opts.year}` + (opts.start_month > 1 ? ` from ${MONTHS[opts.start_month - 1]}` : ""));
+      return { ok: true, year: opts.year, tasks_per_month: (filled.monthly ?? []).map((m: any) => (m.rows ?? []).length),
+        rows_added: report.rows_added, results_filled: report.results_filled, results_raised: report.results_raised ?? [],
+        extras_filled: report.extras_filled, tasks_not_used: report.tasks_not_used, still_missing: report.missing_priority,
+        note: report.note ?? null, form_complete: formComplete(filled) };
+    }
+    case "copy_from_record": {
+      if (!id) return { error: "bad id" };
+      const from = typeof input?.from_id === "string" && UUID.test(input.from_id) ? input.from_id : null;
+      if (!from || from === id) return { error: "bad from_id" };
+      const parts = (Array.isArray(input?.parts) ? input.parts : []).filter((x: any) => COPYABLE.includes(x));
+      if (!parts.length) return { error: `parts must be some of ${COPYABLE.join(", ")}` };
+      const [r, src] = [await getRow(id), await getRow(from)];
+      if (!r || !src) return { error: "not found" };
+      const data = structuredClone(r.data ?? {});
+      const copied: string[] = [], absent: string[] = [];
+      for (const k of parts) {
+        const v = src.data?.[k];
+        if (v === undefined || v === null || (k.endsWith("signature") && !v?.png)) { absent.push(k); continue; }
+        data[k] = structuredClone(v); copied.push(k);
+      }
+      if (!copied.length) return { error: `nothing to copy: the other record has no ${absent.join(", ")}` };
+      const { error } = await db.from("epms_submissions").update({ data, ...summaryCols(data) }).eq("id", id);
+      if (error) return { error: "could not save" };
+      const srcName = [src.first_name, src.surname].filter(Boolean).join(" ");
+      await logEvent(id, `copied ${copied.join(", ")} from ${srcName}'s record`);
+      return { ok: true, copied, not_on_other_record: absent, from: srcName };
+    }
+    case "list_records": {
+      const rows = await allRows(!!input?.include_archived);
+      const s = String(input?.search ?? "").toLowerCase().trim(), unit = String(input?.unit ?? "").toLowerCase().trim();
+      const y = yearOf({ year: input?.year }), pay = String(input?.payment ?? "any"), bld = String(input?.build ?? "any");
+      const out = rows.filter((r) => (!s || `${r.first_name} ${r.surname} ${r.unit} ${r.ippis}`.toLowerCase().includes(s))
+        && (!unit || String(r.unit ?? "").toLowerCase().includes(unit)) && (!y || r.y === y)
+        && (pay === "any" || (pay === "paid" ? r.payment_status === "paid" : pay === "complimentary" ? !!r.complimentary : r.payment_status !== "paid" && !r.complimentary))
+        && (bld === "any" || r.state === bld));
+      const lim = Math.min(100, Math.max(1, Number(input?.limit) || 50));
+      return { count: out.length, shown: Math.min(lim, out.length), records: out.slice(0, lim).map((r) => ({ id: r.id, name: [r.first_name, r.surname].filter(Boolean).join(" "),
+        unit: r.unit, year: r.y, paid: r.payment_status === "paid", complimentary: !!r.complimentary, build: r.state, form_complete: r.complete,
+        quarters: r.build_report?.quarters ?? null, updated: r.data_updated_at })) };
+    }
+    case "overview": {
+      const rows = await allRows(false);
+      const tally = (f: (r: any) => string) => rows.reduce((m: Record<string, number>, r) => { const k = f(r) || "(none)"; m[k] = (m[k] ?? 0) + 1; return m; }, {});
+      const paid = rows.filter((r) => r.payment_status === "paid");
+      const week = Date.now() - 7 * 86400_000;
+      return { records: rows.length, paid: paid.length, complimentary: rows.filter((r) => r.complimentary).length,
+        unpaid: rows.filter((r) => r.payment_status !== "paid" && !r.complimentary).length,
+        money_received_ngn: paid.reduce((t, r) => t + (Number(r.amount_paid) || 0), 0),
+        builds: tally((r) => r.state), failed: rows.filter((r) => r.state === "failed").map((r) => ({ id: r.id, name: `${r.first_name ?? ""} ${r.surname ?? ""}`.trim(), error: r.build_error })),
+        paid_but_form_incomplete: rows.filter((r) => (r.payment_status === "paid" || r.complimentary) && !r.complete).map((r) => `${r.first_name ?? ""} ${r.surname ?? ""}`.trim()),
+        by_year: tally((r) => String(r.y ?? "")), by_unit: Object.fromEntries(Object.entries(tally((r) => r.unit)).sort((a, b) => b[1] - a[1]).slice(0, 20)),
+        new_last_7_days: rows.filter((r) => T(r.created_at) >= week).length };
+    }
+    case "show_files": {
+      if (!id) return { error: "bad id" };
+      const r = await getRow(id); if (!r) return { error: "not found" };
+      return { ok: true, shown_on_screen: true, built_at: r.built_at, files: (Array.isArray(r.build_files) ? r.build_files : []).length,
+        note: r.built_at ? "Her links are on the admin's screen now." : "Nothing built yet; links will appear on screen when the build finishes." };
     }
     case "build_status": {
       if (!id) return { error: "bad id" };
@@ -316,14 +454,9 @@ Deno.serve(async (req) => {
   if (!auth) return json({ error: "wrong_passcode" }, 401);
 
   if (body.action === "ping") {
-    // check both keys really work (never returns the keys themselves)
-    let ai = false, ai_error = "", fast_build = false, build_error = "";
-    if (ANTHROPIC_KEY) {
-      try {
-        const r = await fetch("https://api.anthropic.com/v1/models?limit=1", { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01" } });
-        ai = r.ok; if (!r.ok) ai_error = r.status === 401 ? "the Anthropic key was rejected" : `Anthropic answered ${r.status}`;
-      } catch { ai_error = "Anthropic could not be reached"; }
-    } else ai_error = "ANTHROPIC_API_KEY is not set";
+    // check every key really works (never returns the keys themselves)
+    const [g, c] = await Promise.all([pingGemini(), pingClaude()]);
+    let fast_build = false, build_error = "";
     if (GH_TOKEN) {
       try {
         const r = await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/build-workbooks.yml`, {
@@ -331,7 +464,8 @@ Deno.serve(async (req) => {
         fast_build = r.ok; if (!r.ok) build_error = r.status === 401 ? "the GitHub token was rejected" : r.status === 404 ? "the GitHub token can't see the uch-epms-form repository" : `GitHub answered ${r.status}`;
       } catch { build_error = "GitHub could not be reached"; }
     } else build_error = "GH_DISPATCH_TOKEN is not set";
-    return json({ ok: true, ai, ai_error, fast_build, build_error, models: MODELS });
+    return json({ ok: true, ai: g.ok || c.ok, gemini: g.ok, gemini_error: g.error, gemini_model: g.model, claude: c.ok, claude_error: c.error,
+                  ai_error: g.ok || c.ok ? "" : `${g.error}; ${c.error}`, fast_build, build_error, models: ENGINES });
   }
 
   if (body.action === "upload") {
@@ -407,8 +541,7 @@ Deno.serve(async (req) => {
   }
 
   if (body.action === "chat") {
-    if (!ANTHROPIC_KEY) return json({ error: "no_ai_key" }, 503);
-    const model = MODELS.includes(body.model) ? body.model : MODELS[0];
+    const choice = ENGINES.includes(body.model) ? body.model : "auto";
     const messages = Array.isArray(body.messages) ? body.messages : [];
     if (!messages.length) return json({ error: "no_messages" }, 400);
     let focus = "";
@@ -416,23 +549,18 @@ Deno.serve(async (req) => {
       const { data: f } = await db.from("epms_submissions").select("first_name, surname, unit").eq("id", body.focus_id).maybeSingle();
       if (f) focus = `The admin has this record open: ${[f.first_name, f.surname].filter(Boolean).join(" ")}${f.unit ? ` (${f.unit})` : ""}, id ${body.focus_id}. Unless told otherwise, the instruction is about her.`;
     }
-    const tools = TOOLS.map((t, i) => (i === TOOLS.length - 1 ? { ...t, cache_control: { type: "ephemeral" } } : t));
-    const system: any[] = [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }];
-    if (focus) system.push({ type: "text", text: focus });
-    system.push({ type: "text", text: body.approved === true
+    const system = [{ text: SYSTEM_PROMPT }];
+    if (focus) system.push({ text: focus });
+    system.push({ text: body.approved === true
       ? "The admin has just approved your last plan. Carry out exactly that plan now, then report briefly. If something new or different turns up, stop and propose a fresh plan."
       : "No plan is approved for this message yet. Read what you need, then call propose_plan for any change and stop." });
-    system.push({ type: "text", text: `Today is ${new Date().toISOString().slice(0, 10)}.` });
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model, max_tokens: 16000, system, tools, messages, stream: true }),
-    });
-    if (!r.ok || !r.body) {
-      let msg = ""; try { msg = (await r.json())?.error?.message ?? ""; } catch { /* */ }
-      return json({ error: "ai_error", status: r.status, message: msg.slice(0, 300) }, 502);
+    system.push({ text: `Today is ${new Date().toISOString().slice(0, 10)}.` });
+    try {
+      const stream = await chat(choice, system, messages, TOOLS);
+      return new Response(stream, { headers: { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
+    } catch (e: any) {
+      return json({ error: "ai_error", status: e?.status ?? 502, message: String(e?.message ?? "AI error").slice(0, 400) }, 502);
     }
-    return new Response(r.body, { headers: { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
   }
   return json({ error: "unknown_action" }, 400);
 });
