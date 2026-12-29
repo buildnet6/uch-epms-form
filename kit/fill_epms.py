@@ -563,6 +563,13 @@ def fill(data, out_path, signature=None, supervisor_signature=None, cso_signatur
         v = (cc.get(k) or '').strip()
         if v:
             pms[a] = v
+    if year != 2025:
+        # the blank template carries 2025 dates (e.g. the contract signing date, 17 Jan 2025): move any left to the record's year
+        for ws in wb.worksheets:
+            for row in ws.iter_rows():
+                for c in row:
+                    if isinstance(c.value, datetime) and c.value.year == 2025:
+                        c.value = c.value.replace(year=year)
     if data.get('drop_closed_sheets'):
         # per-record option: leave out the two closed contract sheets so the workbook opens on her own contract
         for name in [n for n in wb.sheetnames if 'CLOSED' in n.upper()]:
