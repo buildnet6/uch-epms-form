@@ -1255,7 +1255,7 @@ async function aiSend(textOverride, approve){
       if(a.kind==="image" && a.role){
         const png=a.clean||cleanSig(a.img,a.strength,a.mode,a.bold); const up=await acall("upload",{kind:"signature", name:a.name, content:png});
         content.push({type:"text", text:`[Signature of ${SIGROLE[a.role]} attached as file_id ${up.id} (${a.name}). Use set_signature with role "${a.role}".]`});
-        content.push({type:"image", source:{type:"base64", media_type:"image/png", data:png.split(",")[1]}});
+        // the signature image itself stays out of the AI's view (privacy); the AI only needs the file id and whose it is
         shown.push(`<img src="${png}" alt="" style="max-height:40px;background:#fff;border-radius:4px;vertical-align:middle"> signature of ${esc(SIGROLE[a.role])}`);
         files.push(`${a.name} (signature of ${SIGROLE[a.role]})`);
       } else if(a.kind==="image"){
